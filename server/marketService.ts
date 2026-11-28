@@ -60,22 +60,30 @@ async function fetchWithTimeout(url: string, timeoutMs = 4500): Promise<Response
   }
 }
 
+const BINANCE_BASES = [
+  'https://data-api.binance.vision',
+  'https://api.binance.com',
+] as const;
+
 async function fetchBinanceKlines(binanceSymbol: string, limit = 168): Promise<TimedPricePoint[] | null> {
-  try {
-    const res = await fetchWithTimeout(
-      `https://api.binance.com/api/v3/klines?symbol=${binanceSymbol}&interval=1h&limit=${limit}`,
-      4000
-    );
-    if (!res.ok) return null;
-    const rows = (await res.json()) as Array<[number, string, string, string, string]>;
-    if (!Array.isArray(rows) || rows.length < 6) return null;
-    return rows.map((r) => ({
-      t: Number(r[0]),
-      p: Number(r[4]),
-    }));
-  } catch {
-    return null;
+  for (const base of BINANCE_BASES) {
+    try {
+      const res = await fetchWithTimeout(
+        `${base}/api/v3/klines?symbol=${binanceSymbol}&interval=1h&limit=${limit}`,
+        4500
+      );
+      if (!res.ok) continue;
+      const rows = (await res.json()) as Array<[number, string, string, string, string]>;
+      if (!Array.isArray(rows) || rows.length < 6) continue;
+      return rows.map((r) => ({
+        t: Number(r[0]),
+        p: Number(r[4]),
+      }));
+    } catch {
+      // try next mirror
+    }
   }
+  return null;
 }
 
 interface RawCryptoEntry {
@@ -90,46 +98,48 @@ interface RawCryptoEntry {
 async function fetchCryptoPrices(): Promise<{ map: Map<string, RawCryptoEntry>; ok: boolean }> {
   const result = new Map<string, RawCryptoEntry>();
 
-  // Primary: Binance Spot 24h ticker + exact 1h timestamped klines (accurate to the hour)
-  try {
-    const symbolsParam = encodeURIComponent(JSON.stringify(CRYPTO_CONFIG.map((c) => c.binanceSymbol)));
-    const [tickerRes, klineResults] = await Promise.all([
-      fetchWithTimeout(`https://api.binance.com/api/v3/ticker/24hr?symbols=${symbolsParam}`, 4500),
-      Promise.all(CRYPTO_CONFIG.map((c) => fetchBinanceKlines(c.binanceSymbol, 168))),
-    ]);
+  // Primary: Binance public market-data endpoint (data-api.binance.vision works globally incl. US hosts)
+  const symbolsParam = encodeURIComponent(JSON.stringify(CRYPTO_CONFIG.map((c) => c.binanceSymbol)));
+  for (const base of BINANCE_BASES) {
+    try {
+      const [tickerRes, klineResults] = await Promise.all([
+        fetchWithTimeout(`${base}/api/v3/ticker/24hr?symbols=${symbolsParam}`, 5000),
+        Promise.all(CRYPTO_CONFIG.map((c) => fetchBinanceKlines(c.binanceSymbol, 168))),
+      ]);
 
-    if (tickerRes.ok) {
-      const rows = (await tickerRes.json()) as Array<{
-        symbol: string;
-        lastPrice: string;
-        priceChangePercent: string;
-        highPrice: string;
-        lowPrice: string;
-      }>;
+      if (tickerRes.ok) {
+        const rows = (await tickerRes.json()) as Array<{
+          symbol: string;
+          lastPrice: string;
+          priceChangePercent: string;
+          highPrice: string;
+          lowPrice: string;
+        }>;
 
-      for (const row of rows) {
-        const cfgIdx = CRYPTO_CONFIG.findIndex((c) => c.binanceSymbol === row.symbol);
-        if (cfgIdx < 0) continue;
-        const cfg = CRYPTO_CONFIG[cfgIdx];
-        const price = Number(row.lastPrice);
-        if (!Number.isFinite(price) || price <= 0) continue;
-        const timed = klineResults[cfgIdx] ?? undefined;
-        result.set(cfg.symbol, {
-          price,
-          change24h: Number(row.priceChangePercent) || 0,
-          high24h: Number(row.highPrice) || price * 1.02,
-          low24h: Number(row.lowPrice) || price * 0.98,
-          timedHistory: timed,
-          source: 'Binance Spot Live',
-        });
+        for (const row of rows) {
+          const cfgIdx = CRYPTO_CONFIG.findIndex((c) => c.binanceSymbol === row.symbol);
+          if (cfgIdx < 0) continue;
+          const cfg = CRYPTO_CONFIG[cfgIdx];
+          const price = Number(row.lastPrice);
+          if (!Number.isFinite(price) || price <= 0) continue;
+          const timed = klineResults[cfgIdx] ?? undefined;
+          result.set(cfg.symbol, {
+            price,
+            change24h: Number(row.priceChangePercent) || 0,
+            high24h: Number(row.highPrice) || price * 1.02,
+            low24h: Number(row.lowPrice) || price * 0.98,
+            timedHistory: timed,
+            source: 'Binance Spot Live',
+          });
+        }
+
+        if (result.size >= 4) {
+          return { map: result, ok: true };
+        }
       }
-
-      if (result.size >= 4) {
-        return { map: result, ok: true };
-      }
+    } catch {
+      // Try next mirror or fallback
     }
-  } catch {
-    // Fall through to CoinGecko
   }
 
   // Secondary: CoinGecko markets with 7d sparkline
@@ -191,32 +201,35 @@ async function fetchForexPrices(): Promise<{ map: Map<string, RawForexEntry>; ok
   const result = new Map<string, RawForexEntry>();
 
   // Fetch XAU/USD live via Binance PAXGUSDT 24h ticker + 1h klines
-  try {
-    const [paxgTickerRes, paxgKlines] = await Promise.all([
-      fetchWithTimeout('https://api.binance.com/api/v3/ticker/24hr?symbol=PAXGUSDT', 3500),
-      fetchBinanceKlines('PAXGUSDT', 168),
-    ]);
-    if (paxgTickerRes.ok) {
-      const t = (await paxgTickerRes.json()) as {
-        lastPrice: string;
-        priceChangePercent: string;
-        highPrice: string;
-        lowPrice: string;
-      };
-      const goldPrice = Number(t.lastPrice);
-      if (goldPrice > 1000) {
-        result.set('XAU/USD', {
-          price: goldPrice,
-          change24h: Number(t.priceChangePercent) || 0,
-          high24h: Number(t.highPrice) || goldPrice * 1.01,
-          low24h: Number(t.lowPrice) || goldPrice * 0.99,
-          timedHistory: paxgKlines ?? undefined,
-          source: 'PAXG Spot Gold Live',
-        });
+  for (const base of BINANCE_BASES) {
+    try {
+      const [paxgTickerRes, paxgKlines] = await Promise.all([
+        fetchWithTimeout(`${base}/api/v3/ticker/24hr?symbol=PAXGUSDT`, 4000),
+        fetchBinanceKlines('PAXGUSDT', 168),
+      ]);
+      if (paxgTickerRes.ok) {
+        const t = (await paxgTickerRes.json()) as {
+          lastPrice: string;
+          priceChangePercent: string;
+          highPrice: string;
+          lowPrice: string;
+        };
+        const goldPrice = Number(t.lastPrice);
+        if (goldPrice > 1000) {
+          result.set('XAU/USD', {
+            price: goldPrice,
+            change24h: Number(t.priceChangePercent) || 0,
+            high24h: Number(t.highPrice) || goldPrice * 1.01,
+            low24h: Number(t.lowPrice) || goldPrice * 0.99,
+            timedHistory: paxgKlines ?? undefined,
+            source: 'PAXG Spot Gold Live',
+          });
+          break;
+        }
       }
+    } catch {
+      // try next mirror
     }
-  } catch {
-    // ignore
   }
 
   // Primary FX: Frankfurter (ECB daily dated timeseries)
